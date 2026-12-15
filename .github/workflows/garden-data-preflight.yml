@@ -1,0 +1,42 @@
+name: Garden data preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate published JSON without executing upstream code
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request, collections
+          sha = os.environ["SOURCE_SHA"]
+          assert re.fullmatch(r"[0-9a-f]{40}", sha)
+          url = "https://raw.githubusercontent.com/alettlewis/openplantdb/" + sha + "/data/plants.json"
+          with urllib.request.urlopen(url, timeout=120) as response:
+              raw = response.read(110_000_001)
+          assert len(raw) <= 110_000_000, "Dataset exceeds preflight size limit"
+          records = json.loads(raw)
+          assert isinstance(records, list) and records
+          seen = set()
+          categories = collections.Counter()
+          largest = 0
+          for record in records:
+              assert isinstance(record, dict)
+              for key in ("slug", "common_name", "category"):
+                  assert isinstance(record.get(key), str) and record[key].strip(), "Missing required field"
+              assert record["slug"] not in seen, "Duplicate slug"
+              seen.add(record["slug"])
+              categories[record["category"]] += 1
+              largest = max(largest, len(json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")))
+          print("Source commit:", sha)
+          print("Records:", len(records))
+          print("Source bytes:", len(raw))
+          print("Largest record bytes:", largest)
+          print("Categories:", dict(categories))
+          print("Estimated initial row writes including two indexes:", len(records)*3)
+          PY
