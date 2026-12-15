@@ -1,0 +1,71 @@
+name: Garden staging import
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/garden-staging-import.yml']
+  schedule:
+    - cron: '25 8 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: garden-staging-import
+  cancel-in-progress: false
+jobs:
+  import:
+    if: github.repository == 'alettlewis/openplantdb' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Import bounded batch from validated snapshot
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.parse,re,datetime
+          account=os.environ['CF_ACCOUNT'].strip()
+          token=os.environ['CF_TOKEN'].strip()
+          assert re.fullmatch(r'[a-fA-F0-9]{32}',account) and token
+          base='https://api.cloudflare.com/client/v4/accounts/'+account+'/d1/database'
+          def api(path,body=None):
+              req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=90) as res:
+                  obj=json.load(res)
+              if not obj.get('success'): raise RuntimeError('Cloudflare request failed')
+              return obj['result']
+          dbs=api('?name=garden-plants-staging')
+          matches=[d for d in dbs if d['name']=='garden-plants-staging']
+          assert len(matches)==1
+          db=matches[0]['uuid']
+          def query(sql,params=None):
+              result=api('/'+db+'/query',{'sql':sql,'params':params or []})
+              assert all(r.get('success') for r in result)
+              return result[0]['results']
+          sha='ac0a64fc9ce9bed5e5ad034867d8fde55d943692'
+          with urllib.request.urlopen('https://raw.githubusercontent.com/alettlewis/openplantdb/'+sha+'/data/plants.json',timeout=120) as res:
+              records=json.loads(res.read(110000001))
+          assert len(records)==45601 and len({r['slug'] for r in records})==45601
+          query('CREATE TABLE IF NOT EXISTS garden_import_days (day TEXT PRIMARY KEY)')
+          existing={r['slug'] for r in query('SELECT slug FROM plants')}
+          expected={r['slug'] for r in records}
+          assert existing <= expected, 'Unexpected staging records'
+          if existing==expected:
+              print('Import complete:',len(existing))
+              exit()
+          day=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+          if query('SELECT day FROM garden_import_days WHERE day=?',[day]):
+              print('Daily batch already attempted; waiting for next UTC day')
+              exit()
+          query('INSERT INTO garden_import_days(day) VALUES (?)',[day])
+          pending=[r for r in records if r['slug'] not in existing][:15201]
+          for i in range(0,len(pending),15):
+              batch=pending[i:i+15]
+              params=[]
+              for r in batch:
+                  params.extend([r['slug'],r['common_name'],r.get('scientific_name'),r['category'],r.get('subcategory'),json.dumps(r,ensure_ascii=False,allow_nan=False,separators=(',',':'))])
+              sql='INSERT INTO plants(slug,common_name,scientific_name,category,subcategory,data) VALUES '+','.join(['(?,?,?,?,?,?)']*len(batch))+' ON CONFLICT(slug) DO NOTHING'
+              query(sql,params)
+          count=query('SELECT COUNT(*) AS n FROM plants')[0]['n']
+          print('Imported total:',count,'of',len(records))
+          PY
