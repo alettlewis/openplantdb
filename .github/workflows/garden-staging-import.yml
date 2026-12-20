@@ -19,6 +19,7 @@ jobs:
     steps:
       - name: Synchronize validated upstream additions in staging only
         env:
+          GH_TOKEN: ${{ github.token }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
@@ -28,6 +29,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import urllib.request
           
           UPSTREAM = 'cwfrazier1/openplantdb'
@@ -54,10 +56,30 @@ jobs:
               return raw
           
           def latest_sha():
-              branch = json.loads(public_bytes('https://api.github.com/repos/' + UPSTREAM + '/branches/main', 1_000_000))
-              sha = branch['commit']['sha']
-              require(sha_ok(sha), 'Invalid upstream revision')
-              return sha
+              # Resolve the immutable commit without the shared unauthenticated REST quota.
+              # No upstream files are checked out or executed.
+              env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GIT_TERMINAL_PROMPT': '0',
+                     'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
+              try:
+                  result = subprocess.run(['git', 'ls-remote', '--exit-code',
+                                           'https://github.com/' + UPSTREAM + '.git', 'refs/heads/main'],
+                                          env=env, capture_output=True, text=True, check=True, timeout=60)
+                  fields = result.stdout.strip().split()
+                  require(len(fields) == 2 and fields[1] == 'refs/heads/main' and sha_ok(fields[0]),
+                          'Invalid upstream Git reference')
+                  return fields[0]
+              except (subprocess.SubprocessError, OSError):
+                  # Fall back to the GitHub Actions run token (read-only, no paid API).
+                  token = os.environ.get('GH_TOKEN', '').strip()
+                  require(token, 'Git reference lookup failed and no GitHub run token available')
+                  request = urllib.request.Request('https://api.github.com/repos/' + UPSTREAM + '/branches/main',
+                                                   headers={'Authorization': 'Bearer ' + token,
+                                                            'User-Agent': 'Garden-staging-sync'})
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      branch = json.loads(response.read(1_000_000))
+                  sha = branch['commit']['sha']
+                  require(sha_ok(sha), 'Invalid upstream revision')
+                  return sha
           
           def raw_url(repo, sha, path):
               require(repo in (UPSTREAM, BASELINE_REPO) and sha_ok(sha), 'Invalid source reference')
