@@ -17,55 +17,179 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Import bounded batch from validated snapshot
+      - name: Synchronize validated upstream additions in staging only
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           python3 - <<'PY'
-          import os,json,urllib.request,urllib.parse,re,datetime
-          account=os.environ['CF_ACCOUNT'].strip()
-          token=os.environ['CF_TOKEN'].strip()
-          assert re.fullmatch(r'[a-fA-F0-9]{32}',account) and token
-          base='https://api.cloudflare.com/client/v4/accounts/'+account+'/d1/database'
-          def api(path,body=None):
-              req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
-              with urllib.request.urlopen(req,timeout=90) as res:
-                  obj=json.load(res)
-              if not obj.get('success'): raise RuntimeError('Cloudflare request failed')
-              return obj['result']
-          dbs=api('?name=garden-plants-staging')
-          matches=[d for d in dbs if d['name']=='garden-plants-staging']
-          assert len(matches)==1
-          db=matches[0]['uuid']
-          def query(sql,params=None):
-              result=api('/'+db+'/query',{'sql':sql,'params':params or []})
-              assert all(r.get('success') for r in result)
-              return result[0]['results']
-          sha='ac0a64fc9ce9bed5e5ad034867d8fde55d943692'
-          with urllib.request.urlopen('https://raw.githubusercontent.com/alettlewis/openplantdb/'+sha+'/data/plants.json',timeout=120) as res:
-              records=json.loads(res.read(110000001))
-          assert len(records)==45601 and len({r['slug'] for r in records})==45601
-          query('CREATE TABLE IF NOT EXISTS garden_import_days (day TEXT PRIMARY KEY)')
-          existing={r['slug'] for r in query('SELECT slug FROM plants')}
-          expected={r['slug'] for r in records}
-          assert existing <= expected, 'Unexpected staging records'
-          if existing==expected:
-              print('Import complete:',len(existing))
-              exit()
-          day=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-          if query('SELECT day FROM garden_import_days WHERE day=?',[day]):
-              print('Daily batch already attempted; waiting for next UTC day')
-              exit()
-          query('INSERT INTO garden_import_days(day) VALUES (?)',[day])
-          pending=[r for r in records if r['slug'] not in existing][:15201]
-          for i in range(0,len(pending),15):
-              batch=pending[i:i+15]
-              params=[]
-              for r in batch:
-                  params.extend([r['slug'],r['common_name'],r.get('scientific_name'),r['category'],r.get('subcategory'),json.dumps(r,ensure_ascii=False,allow_nan=False,separators=(',',':'))])
-              sql='INSERT INTO plants(slug,common_name,scientific_name,category,subcategory,data) VALUES '+','.join(['(?,?,?,?,?,?)']*len(batch))+' ON CONFLICT(slug) DO NOTHING'
-              query(sql,params)
-          count=query('SELECT COUNT(*) AS n FROM plants')[0]['n']
-          print('Imported total:',count,'of',len(records))
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import urllib.request
+          
+          UPSTREAM = 'cwfrazier1/openplantdb'
+          BASELINE_REPO = 'alettlewis/openplantdb'
+          BASELINE_SHA = 'ac0a64fc9ce9bed5e5ad034867d8fde55d943692'
+          LICENSE_SHA256 = 'a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499'
+          MAX_SOURCE_BYTES = 200_000_000
+          MAX_RECORD_BYTES = 100_000
+          MAX_DAILY_NEW = 2000
+          BATCH_SIZE = 15
+          
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+          
+          def sha_ok(sha):
+              return isinstance(sha, str) and re.fullmatch(r'[a-f0-9]{40}', sha)
+          
+          def public_bytes(url, limit):
+              req = urllib.request.Request(url, headers={'User-Agent': 'Garden-staging-sync'})
+              with urllib.request.urlopen(req, timeout=180) as response:
+                  raw = response.read(limit + 1)
+              require(0 < len(raw) <= limit, 'Upstream response empty or above size limit')
+              return raw
+          
+          def latest_sha():
+              branch = json.loads(public_bytes('https://api.github.com/repos/' + UPSTREAM + '/branches/main', 1_000_000))
+              sha = branch['commit']['sha']
+              require(sha_ok(sha), 'Invalid upstream revision')
+              return sha
+          
+          def raw_url(repo, sha, path):
+              require(repo in (UPSTREAM, BASELINE_REPO) and sha_ok(sha), 'Invalid source reference')
+              return 'https://raw.githubusercontent.com/' + repo + '/' + sha + '/' + path
+          
+          def load_snapshot(repo, sha):
+              license_raw = public_bytes(raw_url(repo, sha, 'LICENSE'), 100_000)
+              require(hashlib.sha256(license_raw).hexdigest() == LICENSE_SHA256,
+                      'Upstream license differs from verified CC0 text; review required')
+              records = json.loads(public_bytes(raw_url(repo, sha, 'data/plants.json'), MAX_SOURCE_BYTES))
+              require(isinstance(records, list) and 0 < len(records), 'Invalid source dataset')
+              indexed = {}
+              for row in records:
+                  require(isinstance(row, dict), 'Invalid plant record')
+                  for key in ('slug', 'common_name', 'category'):
+                      require(isinstance(row.get(key), str) and row[key].strip(), 'Missing required plant field')
+                  for key in ('scientific_name', 'subcategory'):
+                      require(row.get(key) is None or isinstance(row[key], str), 'Invalid optional plant field')
+                  slug = row['slug']
+                  require(slug not in indexed, 'Duplicate slug in source dataset')
+                  payload = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                  require(len(payload.encode('utf-8')) <= MAX_RECORD_BYTES, 'Plant record exceeds size limit')
+                  indexed[slug] = row
+              return indexed
+          
+          class Staging:
+              def __init__(self):
+                  account = os.environ['CF_ACCOUNT'].strip()
+                  self.token = os.environ['CF_TOKEN'].strip()
+                  require(re.fullmatch(r'[a-fA-F0-9]{32}', account) and self.token, 'Missing Cloudflare credentials')
+                  self.base = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/d1/database'
+                  matches = [d for d in self.api('?name=garden-plants-staging') if d['name'] == 'garden-plants-staging']
+                  require(len(matches) == 1, 'Expected exactly one staging database')
+                  self.db = matches[0]['uuid']
+                  require(re.fullmatch(r'[a-fA-F0-9-]{36}', self.db), 'Invalid staging UUID')
+                  size = matches[0].get('file_size')
+                  if isinstance(size, (int, float)):
+                      require(size < 450_000_000, 'Staging approaching Free database capacity; review required')
+          
+              def api(self, path, body=None):
+                  request = urllib.request.Request(
+                      self.base + path, data=None if body is None else json.dumps(body).encode(),
+                      headers={'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(request, timeout=90) as response:
+                      obj = json.load(response)
+                  require(obj.get('success') is True, 'Cloudflare request failed')
+                  return obj['result']
+          
+              def query(self, sql, params=None):
+                  result = self.api('/' + self.db + '/query', {'sql': sql, 'params': params or []})
+                  require(len(result) == 1 and result[0].get('success') is True, 'Staging SQL failed')
+                  return result[0]['results']
+          
+              def slugs(self):
+                  existing = set()
+                  after = ''
+                  while True:
+                      page = self.query('SELECT slug FROM plants WHERE slug > ? ORDER BY slug LIMIT 5000', [after])
+                      if not page:
+                          return existing
+                      existing.update(row['slug'] for row in page)
+                      after = page[-1]['slug']
+          
+              def count(self):
+                  return self.query('SELECT COUNT(*) AS n FROM plants')[0]['n']
+          
+          def sync(db):
+              sha = latest_sha()
+              print('Upstream revision:', sha)
+              db.query('CREATE TABLE IF NOT EXISTS garden_upstream_sync_state (id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, source_count INTEGER NOT NULL, staging_count INTEGER NOT NULL, completed_at TEXT NOT NULL)')
+              db.query('CREATE TABLE IF NOT EXISTS garden_upstream_sync_review (revision TEXT PRIMARY KEY, previous_revision TEXT NOT NULL, changed_count INTEGER NOT NULL, removed_count INTEGER NOT NULL)')
+              state = db.query('SELECT revision,source_count,staging_count FROM garden_upstream_sync_state WHERE id=1')
+              if state and state[0]['revision'] == sha and state[0]['staging_count'] == db.count():
+                  print('No new upstream revision; staging count:', state[0]['staging_count'])
+                  return
+          
+              records = load_snapshot(UPSTREAM, sha)
+              old_sha = state[0]['revision'] if state else BASELINE_SHA
+              if old_sha == sha:
+                  previous = records
+              else:
+                  previous = load_snapshot(UPSTREAM if state else BASELINE_REPO, old_sha)
+              changed = sorted(s for s in records.keys() & previous.keys() if records[s] != previous[s])
+              removed = sorted(previous.keys() - records.keys())
+              print('Validated source records:', len(records))
+              print('Source additions since last complete snapshot:', len(records.keys() - previous.keys()))
+              print('Upstream edits retained for review (not overwritten):', len(changed), json.dumps(changed[:20]))
+              print('Upstream removals retained for review (not deleted):', len(removed), json.dumps(removed[:20]))
+          
+              existing = db.slugs()
+              require(len(existing) == db.count(), 'Unable to enumerate all staging slugs')
+              # Preserve existing records, including source records that upstream removes.
+              print('Staging-only records retained:', len(existing - records.keys()))
+              pending = [row for slug, row in records.items() if slug not in existing]
+              print('Missing source records:', len(pending))
+          
+              if pending:
+                  db.query('CREATE TABLE IF NOT EXISTS garden_import_days (day TEXT PRIMARY KEY)')
+                  day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+                  if db.query('SELECT day FROM garden_import_days WHERE day=?', [day]):
+                      print('Daily batch already attempted; waiting for next UTC day')
+                      return
+                  # Reserve the day's write budget before starting. A failed batch is retried next day.
+                  db.query('INSERT INTO garden_import_days(day) VALUES (?)', [day])
+                  pending = pending[:MAX_DAILY_NEW]
+                  for i in range(0, len(pending), BATCH_SIZE):
+                      batch = pending[i:i+BATCH_SIZE]
+                      params = []
+                      for row in batch:
+                          params.extend([row['slug'], row['common_name'], row.get('scientific_name'),
+                                         row['category'], row.get('subcategory'),
+                                         json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(',', ':'))])
+                      sql = 'INSERT INTO plants(slug,common_name,scientific_name,category,subcategory,data) VALUES ' + ','.join(['(?,?,?,?,?,?)'] * len(batch)) + ' ON CONFLICT(slug) DO NOTHING'
+                      db.query(sql, params)
+          
+              after = db.slugs()
+              require(len(after) == db.count() and existing <= after, 'Post-import validation failed')
+              remaining = records.keys() - after
+              print('New staging records:', len(after - existing))
+              print('Staging total:', len(after))
+              print('Missing source records after run:', len(remaining))
+              if remaining:
+                  print('More additions will be processed on the next UTC day.')
+                  return
+              # Only mark a revision complete once every upstream slug exists in staging.
+              if changed or removed:
+                  db.query('INSERT INTO garden_upstream_sync_review(revision,previous_revision,changed_count,removed_count) VALUES (?,?,?,?) ON CONFLICT(revision) DO NOTHING',
+                           [sha, old_sha, len(changed), len(removed)])
+              db.query('INSERT INTO garden_upstream_sync_state(id,revision,source_count,staging_count,completed_at) VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,source_count=excluded.source_count,staging_count=excluded.staging_count,completed_at=excluded.completed_at',
+                       [sha, len(records), len(after), datetime.datetime.now(datetime.timezone.utc).isoformat()])
+              print('Synchronization complete:', sha, len(records), 'source records')
+          
+          if __name__ == '__main__':
+              sync(Staging())
           PY
