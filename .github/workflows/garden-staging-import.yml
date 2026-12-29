@@ -3,8 +3,6 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/garden-staging-import.yml']
-  schedule:
-    - cron: '25 8 * * *'
   workflow_dispatch:
 permissions:
   contents: read
